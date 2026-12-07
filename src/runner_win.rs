@@ -6,11 +6,13 @@ use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::ptr::{null, null_mut};
+use std::ptr::{eq as ptr_eq, null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use parking_lot::RwLock;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetHandleInformation, ERROR_MORE_DATA, HANDLE, HANDLE_FLAG_INHERIT,
@@ -176,16 +178,70 @@ pub struct ExternalResult {
     pub timed_out: bool,
 }
 
-type PathCacheMap = HashMap<(u64, String, String), PathBuf>;
+/// `path_hash` → `cwd_key` → `cmd_key` → resolved path.
+/// Nested maps let cache hits use `&str` lookups (`String: Borrow<str>`) with no key clones.
+struct PathCache {
+    map: HashMap<u64, HashMap<String, HashMap<String, PathBuf>>>,
+    n: usize,
+}
 
-static PATH_CACHE: OnceLock<Mutex<PathCacheMap>> = OnceLock::new();
-static ENV_CACHE: OnceLock<HashMap<OsString, OsString>> = OnceLock::new();
+impl PathCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            n: 0,
+        }
+    }
+
+    fn get(&self, path_hash: u64, cwd: &str, cmd: &str) -> Option<&PathBuf> {
+        self.map.get(&path_hash)?.get(cwd)?.get(cmd)
+    }
+
+    fn insert(&mut self, path_hash: u64, cwd: String, cmd: String, path: PathBuf) {
+        if self.n >= 256 {
+            self.map.clear();
+            self.n = 0;
+        }
+        let slot = self
+            .map
+            .entry(path_hash)
+            .or_default()
+            .entry(cwd)
+            .or_default();
+        if slot.insert(cmd, path).is_none() {
+            self.n += 1;
+        }
+    }
+}
+
+struct ProcessEnvCache {
+    map: HashMap<OsString, OsString>,
+    fingerprint: u64,
+    block: OnceLock<Vec<u16>>,
+}
+
+static PATH_CACHE: OnceLock<RwLock<PathCache>> = OnceLock::new();
+static ENV_CACHE: OnceLock<ProcessEnvCache> = OnceLock::new();
+
+fn path_cache() -> &'static RwLock<PathCache> {
+    PATH_CACHE.get_or_init(|| RwLock::new(PathCache::new()))
+}
+
+fn process_env_cache() -> &'static ProcessEnvCache {
+    ENV_CACHE.get_or_init(|| {
+        let map: HashMap<OsString, OsString> = std::env::vars_os().collect();
+        let fingerprint = env_fingerprint(&map);
+        ProcessEnvCache {
+            map,
+            fingerprint,
+            block: OnceLock::new(),
+        }
+    })
+}
 
 /// Returns a cached snapshot of the process environment to avoid scanning PEB on every job.
 pub fn cached_process_env() -> HashMap<OsString, OsString> {
-    ENV_CACHE
-        .get_or_init(|| std::env::vars_os().collect())
-        .clone()
+    process_env_cache().map.clone()
 }
 
 fn hash_os_str(s: &OsStr) -> u64 {
@@ -194,11 +250,66 @@ fn hash_os_str(s: &OsStr) -> u64 {
     h.finish()
 }
 
+/// Order-independent fingerprint of an env map (XOR of per-entry hashes).
+fn env_fingerprint(env: &HashMap<OsString, OsString>) -> u64 {
+    let mut acc = 0u64;
+    for (k, v) in env {
+        let mut h = DefaultHasher::new();
+        k.hash(&mut h);
+        v.hash(&mut h);
+        acc ^= h.finish();
+    }
+    acc
+}
+
+fn env_matches_cached_process(env: &HashMap<OsString, OsString>) -> bool {
+    let cached = process_env_cache();
+    if ptr_eq(env, &cached.map) {
+        return true;
+    }
+    if env.len() != cached.map.len() {
+        return false;
+    }
+    if env_fingerprint(env) != cached.fingerprint {
+        return false;
+    }
+    env == &cached.map
+}
+
+fn env_block_for(env: &HashMap<OsString, OsString>) -> Cow<'static, [u16]> {
+    if env_matches_cached_process(env) {
+        let cached = process_env_cache();
+        Cow::Borrowed(
+            cached
+                .block
+                .get_or_init(|| build_env_block(&cached.map))
+                .as_slice(),
+        )
+    } else {
+        Cow::Owned(build_env_block(env))
+    }
+}
+
+fn env_var_ignore_ascii_case<'a>(
+    env: &'a HashMap<OsString, OsString>,
+    name: &str,
+) -> Option<&'a OsStr> {
+    env.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_os_str())
+}
+
+fn path_var_has_relative(path_var: Option<&OsStr>) -> bool {
+    path_var
+        .map(|pv| {
+            std::env::split_paths(pv).any(|seg| !seg.as_os_str().is_empty() && seg.is_relative())
+        })
+        .unwrap_or(false)
+}
+
 fn pathext_candidates(env: &HashMap<OsString, OsString>) -> Vec<String> {
-    let raw = env
-        .iter()
-        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATHEXT"))
-        .map(|(_, v)| v.to_string_lossy().into_owned())
+    let raw = env_var_ignore_ascii_case(env, "PATHEXT")
+        .map(|v| v.to_string_lossy().into_owned())
         .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
     let mut exts = Vec::new();
     for part in raw.split(';') {
@@ -229,8 +340,8 @@ pub fn resolve_executable(
 ) -> Result<PathBuf, String> {
     let raw = cmd_name.to_string_lossy();
     let has_sep = raw.contains('/') || raw.contains('\\') || raw.contains(':');
-    let exts = pathext_candidates(env);
     if has_sep {
+        let exts = pathext_candidates(env);
         let p = PathBuf::from(raw.replace('/', "\\"));
         let candidate = if p.is_absolute() { p } else { cwd.join(p) };
         if candidate.extension().is_none() {
@@ -258,55 +369,49 @@ pub fn resolve_executable(
         return Err(format!("{}: command not found", cmd_name.to_string_lossy()));
     }
 
-    let path_var = env
-        .iter()
-        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
-        .map(|(_, v)| v.as_os_str());
-    let pathext_var = env
-        .iter()
-        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATHEXT"))
-        .map(|(_, v)| v.as_os_str());
+    let path_var = env_var_ignore_ascii_case(env, "PATH");
+    let pathext_var = env_var_ignore_ascii_case(env, "PATHEXT");
     let path_hash = path_var.map(hash_os_str).unwrap_or(0)
         ^ pathext_var.map(hash_os_str).unwrap_or(0).rotate_left(17);
-    let path_has_relative = path_var
-        .map(|pv| {
-            std::env::split_paths(pv)
-                .any(|seg| !seg.as_os_str().is_empty() && seg.is_relative())
-        })
-        .unwrap_or(false);
+    let path_has_relative = path_var_has_relative(path_var);
     let cwd_key = cwd.to_string_lossy().to_ascii_lowercase();
     let cmd_key = raw.to_ascii_lowercase();
-    let cache = PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
+
+    let (cwd_hit, global_hit) = {
+        let cache = path_cache().read();
         // Check cwd-specific hit BEFORE global entry so local tools shadow PATH.
-        if let Some(hit) = guard.get(&(path_hash, cwd_key.clone(), cmd_key.clone())) {
-            if hit.is_file() {
-                return Ok(hit.clone());
-            }
+        let cwd_hit = cache
+            .get(path_hash, cwd_key.as_str(), cmd_key.as_str())
+            .cloned();
+        let global_hit = if !path_has_relative && !cwd_key.is_empty() {
+            cache.get(path_hash, "", cmd_key.as_str()).cloned()
+        } else {
+            None
+        };
+        (cwd_hit, global_hit)
+    };
+    if let Some(hit) = cwd_hit {
+        if hit.is_file() {
+            return Ok(hit);
         }
-        if !path_has_relative {
-            if let Some(hit) = guard.get(&(path_hash, String::new(), cmd_key.clone())) {
-                if hit.is_file() {
-                    return Ok(hit.clone());
-                }
-            }
+    }
+    if let Some(hit) = global_hit {
+        if hit.is_file() {
+            return Ok(hit);
         }
     }
 
     let resolved = which::which_in(cmd_name, path_var, cwd)
         .map_err(|e| format!("{}: command not found ({})", cmd_name.to_string_lossy(), e))?;
 
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 256 {
-            guard.clear();
-        }
-        let store_cwd = if resolved.parent() == Some(cwd) || path_has_relative {
-            cwd_key
-        } else {
-            String::new()
-        };
-        guard.insert((path_hash, store_cwd, cmd_key), resolved.clone());
-    }
+    let store_cwd = if resolved.parent() == Some(cwd) || path_has_relative {
+        cwd_key
+    } else {
+        String::new()
+    };
+    path_cache()
+        .write()
+        .insert(path_hash, store_cwd, cmd_key, resolved.clone());
     Ok(resolved)
 }
 
@@ -490,9 +595,8 @@ fn set_inheritable(handle: &OwnedHandle) -> Result<(), String> {
 }
 
 fn resolve_comspec(env: &HashMap<OsString, OsString>) -> PathBuf {
-    env.iter()
-        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("COMSPEC"))
-        .map(|(_, v)| PathBuf::from(v))
+    env_var_ignore_ascii_case(env, "COMSPEC")
+        .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"))
 }
 
@@ -612,7 +716,7 @@ fn spawn_win32_process(
 
     let app_w = to_wide_null(actual_prog.as_os_str());
     let cwd_w = to_wide_null(cwd.as_os_str());
-    let env_w = build_env_block(eff_env.as_ref());
+    let env_w = env_block_for(eff_env.as_ref());
 
     let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -1101,5 +1205,25 @@ mod tests {
             "tool.cmd"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn env_block_reuses_cached_process_env_encoding() {
+        let cached = process_env_cache();
+        let block = env_block_for(&cached.map);
+        assert!(matches!(block, Cow::Borrowed(_)));
+        assert_eq!(&block[..], build_env_block(&cached.map).as_slice());
+
+        let cloned = cached.map.clone();
+        let cloned_block = env_block_for(&cloned);
+        assert!(matches!(cloned_block, Cow::Borrowed(_)));
+
+        let mut tweaked = cloned;
+        tweaked.insert(
+            OsString::from("__FASTSH_ENV_BLOCK_TEST__"),
+            OsString::from("1"),
+        );
+        let owned = env_block_for(&tweaked);
+        assert!(matches!(owned, Cow::Owned(_)));
     }
 }
