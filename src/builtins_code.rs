@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter};
@@ -769,7 +770,10 @@ fn eval_jq_depth(expr: &JqExpr, input: &Value, depth: usize) -> Result<Vec<Value
         JqExpr::Literal(v) => Ok(vec![v.clone()]),
         JqExpr::Pipe(l, r) => {
             let mid = eval_jq_depth(l, input, depth + 1)?;
-            let mut out = Vec::new();
+            if mid.len() == 1 {
+                return eval_jq_depth(r, &mid[0], depth + 1);
+            }
+            let mut out = Vec::with_capacity(mid.len());
             for m in mid {
                 out.append(&mut eval_jq_depth(r, &m, depth + 1)?);
             }
@@ -807,21 +811,18 @@ fn eval_jq_depth(expr: &JqExpr, input: &Value, depth: usize) -> Result<Vec<Value
                 let b = e.map(|x| if x < 0 { (len + x).max(0) } else { x.min(len) }).unwrap_or(len) as usize;
                 Ok(vec![Value::Array(if a < b { arr[a..b].to_vec() } else { Vec::new() })])
             }
-            Value::String(st) => {
-                let chars: Vec<char> = st.chars().collect();
-                let len = chars.len() as isize;
-                let a = s.map(|x| if x < 0 { (len + x).max(0) } else { x.min(len) }).unwrap_or(0) as usize;
-                let b = e.map(|x| if x < 0 { (len + x).max(0) } else { x.min(len) }).unwrap_or(len) as usize;
-                let sub: String = if a < b { chars[a..b].iter().collect() } else { String::new() };
-                Ok(vec![Value::String(sub)])
-            }
+            Value::String(st) => Ok(vec![Value::String(slice_jq_string(st, *s, *e))]),
             Value::Null => Ok(vec![Value::Null]),
             _ if *opt => Ok(Vec::new()),
             _ => Err(format!("jq: cannot slice {}", jq_type_name(input))),
         },
         JqExpr::Iter(opt) => match input {
             Value::Array(arr) => Ok(arr.clone()),
-            Value::Object(m) => Ok(m.values().cloned().collect()),
+            Value::Object(m) => {
+                let mut out = Vec::with_capacity(m.len());
+                out.extend(m.values().cloned());
+                Ok(out)
+            }
             _ if *opt => Ok(Vec::new()),
             _ => Err(format!("jq: cannot iterate over {}", jq_type_name(input))),
         },
@@ -1190,6 +1191,40 @@ fn eval_jq_depth(expr: &JqExpr, input: &Value, depth: usize) -> Result<Vec<Value
     }
 }
 
+fn jq_slice_bounds(len: isize, start: Option<isize>, end: Option<isize>) -> (usize, usize) {
+    let a = start
+        .map(|x| if x < 0 { (len + x).max(0) } else { x.min(len) })
+        .unwrap_or(0) as usize;
+    let b = end
+        .map(|x| if x < 0 { (len + x).max(0) } else { x.min(len) })
+        .unwrap_or(len) as usize;
+    (a, b)
+}
+
+fn slice_jq_string(st: &str, start: Option<isize>, end: Option<isize>) -> String {
+    if st.is_ascii() {
+        let (a, b) = jq_slice_bounds(st.len() as isize, start, end);
+        return if a < b { st[a..b].to_string() } else { String::new() };
+    }
+    let len = st.chars().count() as isize;
+    let (a, b) = jq_slice_bounds(len, start, end);
+    if a >= b {
+        return String::new();
+    }
+    let mut start_b = st.len();
+    let mut end_b = st.len();
+    for (i, (byte_i, _)) in st.char_indices().enumerate() {
+        if i == a {
+            start_b = byte_i;
+        }
+        if i == b {
+            end_b = byte_i;
+            break;
+        }
+    }
+    st[start_b..end_b].to_string()
+}
+
 fn jq_type_name(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
@@ -1313,6 +1348,109 @@ pub(crate) fn looks_like_code_symbol(line: &str) -> bool {
         || is_outline_line("luau", line)
 }
 
+fn outline_within_root(ctx: &ExecCtx, path: &Path) -> bool {
+    ctx.root
+        .as_ref()
+        .is_none_or(|r| check_path_within_root_access(r, path, PathAccess::Read).is_ok())
+}
+
+fn push_outline_tree_entry(
+    entries: &mut Vec<workspace_cache::CachedFileEntry>,
+    root: &Path,
+    path: &Path,
+    depth: usize,
+    is_file: bool,
+    is_dir: bool,
+    is_symlink: bool,
+) {
+    if !(is_file || (is_dir && depth > 0)) {
+        return;
+    }
+    entries.push(workspace_cache::CachedFileEntry {
+        abs_path: path.to_path_buf(),
+        rel_path: format_path_display(root, path),
+        file_name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        ext_lower: if is_file {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        },
+        is_dir,
+        is_file,
+        is_symlink,
+    });
+}
+
+/// Single-directory outline listing. Uses a watched tree when `--root` does not
+/// disagree with `dir` (resolve already rejected paths outside the fence).
+fn collect_outline_dir_cached(dir: &Path, ctx: &ExecCtx) -> (Vec<PathBuf>, bool) {
+    let cache = workspace_cache::global();
+    if let Some(tree) = cache.get_tree(dir, false, false, None) {
+        let mut files = Vec::new();
+        for e in tree.entries.iter() {
+            if e.is_file && outline_within_root(ctx, &e.abs_path) {
+                files.push(e.abs_path.clone());
+            }
+        }
+        return (files, true);
+    }
+
+    let ticket = cache.begin_watched_walk(dir);
+    let mut entries = Vec::new();
+    let mut files = Vec::new();
+    for ent in WalkBuilder::new(dir).require_git(false).threads(4).build().flatten() {
+        let ft = ent.file_type();
+        let is_file = ft.map(|t| t.is_file()).unwrap_or(false);
+        let is_dir = ft.map(|t| t.is_dir()).unwrap_or(false);
+        let is_symlink = ft.map(|t| t.is_symlink()).unwrap_or(false);
+        let path = ent.path();
+        if ticket.is_some() {
+            push_outline_tree_entry(
+                &mut entries,
+                dir,
+                path,
+                ent.depth(),
+                is_file,
+                is_dir,
+                is_symlink,
+            );
+        }
+        if is_file && outline_within_root(ctx, path) {
+            files.push(path.to_path_buf());
+        }
+    }
+    let watched = ticket.is_some();
+    if let Some(ticket) = ticket {
+        cache.put_tree(dir, false, false, None, entries, 0, Some(ticket));
+    }
+    (files, watched)
+}
+
+fn load_outline_bytes(file: &Path, watched: bool) -> Option<std::sync::Arc<Vec<u8>>> {
+    let cache = workspace_cache::global();
+    if watched {
+        if let Some(hit) = cache.get_cached_bytes(file) {
+            return Some(hit);
+        }
+    }
+    if let Ok(meta) = std::fs::metadata(file) {
+        if meta.len() > MAX_OUTLINE_FILE_BYTES {
+            return None;
+        }
+    }
+    if watched {
+        cache.read_file_for_watched_walk(file).ok()
+    } else {
+        cache.read_file_verified(file).ok()
+    }
+}
+
 pub(crate) fn run_outline_sync(
     args: &[String],
     cwd: &Path,
@@ -1344,26 +1482,55 @@ pub(crate) fn run_outline_sync(
     }
 
     let mut files = Vec::new();
-    for t in &targets {
-        let full = match ctx.resolve_path(cwd, t, PathAccess::Read) {
+    let mut watched_reads = false;
+    if targets.len() == 1 {
+        let full = match ctx.resolve_path(cwd, &targets[0], PathAccess::Read) {
             Ok(p) => p,
             Err(msg) => return (1, String::new(), format!("{msg}\n")),
         };
         if full.is_file() {
             files.push(full);
         } else if full.is_dir() {
-            for e in WalkBuilder::new(&full).require_git(false).threads(4).build().flatten() {
-                if e.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
-                    let p = e.into_path();
-                    if ctx.root.as_ref().is_none_or(|r| {
-                        check_path_within_root_access(r, &p, PathAccess::Read).is_ok()
-                    }) {
-                        files.push(p);
+            let root_mismatch = ctx.root.as_ref().is_some_and(|r| {
+                check_path_within_root_access(r, &full, PathAccess::Read).is_err()
+            });
+            if root_mismatch {
+                for e in WalkBuilder::new(&full).require_git(false).threads(4).build().flatten() {
+                    if e.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                        let p = e.into_path();
+                        if outline_within_root(ctx, &p) {
+                            files.push(p);
+                        }
                     }
                 }
+            } else {
+                let (found, watched) = collect_outline_dir_cached(&full, ctx);
+                files = found;
+                watched_reads = watched;
             }
         } else {
-            return (1, String::new(), format!("outline: {t}: not found\n"));
+            return (1, String::new(), format!("outline: {}: not found\n", targets[0]));
+        }
+    } else {
+        for t in &targets {
+            let full = match ctx.resolve_path(cwd, t, PathAccess::Read) {
+                Ok(p) => p,
+                Err(msg) => return (1, String::new(), format!("{msg}\n")),
+            };
+            if full.is_file() {
+                files.push(full);
+            } else if full.is_dir() {
+                for e in WalkBuilder::new(&full).require_git(false).threads(4).build().flatten() {
+                    if e.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                        let p = e.into_path();
+                        if outline_within_root(ctx, &p) {
+                            files.push(p);
+                        }
+                    }
+                }
+            } else {
+                return (1, String::new(), format!("outline: {t}: not found\n"));
+            }
         }
     }
     files.sort();
@@ -1376,17 +1543,12 @@ pub(crate) fn run_outline_sync(
             truncated = true;
             break;
         }
-        if let Ok(meta) = std::fs::metadata(&file) {
-            if meta.len() > MAX_OUTLINE_FILE_BYTES {
-                continue;
-            }
-        }
+        let Some(bytes) = load_outline_bytes(&file, watched_reads) else { continue };
         let ext = file
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
-        let Ok(bytes) = workspace_cache::global().read_file_verified(&file) else { continue };
         if memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some() {
             continue;
         }
@@ -1395,7 +1557,7 @@ pub(crate) fn run_outline_sync(
         for (idx, line) in text.lines().enumerate() {
             if is_outline_line(&ext, line) {
                 let sig = line.trim_end().trim_end_matches('{').trim_end();
-                out.push_str(&format!("{disp}:{}: {sig}\n", idx + 1));
+                let _ = writeln!(out, "{disp}:{}: {sig}", idx + 1);
                 emitted += 1;
                 if max_lines > 0 && emitted >= max_lines {
                     truncated = true;
@@ -1444,6 +1606,50 @@ impl ShellCommand for SliceCommand {
             ExecuteResult::from_exit_code(code)
         }
         .boxed_local()
+    }
+}
+
+fn count_text_lines(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let n = memchr::memchr_iter(b'\n', bytes).count();
+    if bytes.last() == Some(&b'\n') { n } else { n + 1 }
+}
+
+fn append_slice_view(
+    out: &mut String,
+    bytes: &[u8],
+    file_str: &str,
+    start_l: usize,
+    end_l: usize,
+    show_nums: bool,
+) {
+    let text = String::from_utf8_lossy(bytes);
+    let nlines = count_text_lines(&text);
+    if nlines == 0 || start_l > nlines {
+        let _ = writeln!(out, "==> {file_str}:{start_l}-{end_l} (of {nlines}, past EOF) <==");
+        return;
+    }
+    let s = start_l;
+    let e = end_l.min(nlines);
+    let _ = writeln!(out, "==> {file_str}:{s}-{e} (of {nlines}) <==");
+    let mut lnum = 0usize;
+    for line in text.lines() {
+        lnum += 1;
+        if lnum < s {
+            continue;
+        }
+        if lnum > e {
+            break;
+        }
+        let line = line.trim_end_matches('\r');
+        if show_nums {
+            let _ = writeln!(out, "{lnum}: {line}");
+        } else {
+            let _ = writeln!(out, "{line}");
+        }
     }
 }
 
@@ -1534,26 +1740,7 @@ pub(crate) fn run_slice_sync(
                 if idx > 0 {
                     out.push('\n');
                 }
-                let text = String::from_utf8_lossy(&bytes);
-                let lines: Vec<&str> = text.lines().collect();
-                if lines.is_empty() || start_l > lines.len() {
-                    out.push_str(&format!(
-                        "==> {file_str}:{start_l}-{end_l} (of {}, past EOF) <==\n",
-                        lines.len()
-                    ));
-                    continue;
-                }
-                let s = start_l;
-                let e = end_l.min(lines.len());
-                out.push_str(&format!("==> {file_str}:{s}-{e} (of {}) <==\n", lines.len()));
-                for lnum in s..=e {
-                    let line = lines[lnum - 1].trim_end_matches('\r');
-                    if show_nums {
-                        out.push_str(&format!("{lnum}: {line}\n"));
-                    } else {
-                        out.push_str(&format!("{line}\n"));
-                    }
-                }
+                append_slice_view(&mut out, &bytes, file_str, start_l, end_l, show_nums);
             }
             Err(e) => {
                 err.push_str(&format!("slice: {file_str}: {e}\n"));

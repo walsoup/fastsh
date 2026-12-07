@@ -7,6 +7,9 @@ pub enum DiffOp {
     Insert(usize),
 }
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 pub fn normalize_diff_line(s: &str, ignore_case: bool, ignore_ws: bool) -> String {
     let mut res = if ignore_ws {
         s.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -19,20 +22,45 @@ pub fn normalize_diff_line(s: &str, ignore_case: bool, ignore_ws: bool) -> Strin
     res
 }
 
+fn intern_line<'a>(map: &mut HashMap<Cow<'a, str>, u32>, line: Cow<'a, str>) -> u32 {
+    if let Some(&id) = map.get(line.as_ref()) {
+        return id;
+    }
+    let id = map.len() as u32;
+    map.insert(line, id);
+    id
+}
+
 pub fn compute_diff_ops(
     a: &[String],
     b: &[String],
     ignore_case: bool,
     ignore_ws: bool,
 ) -> Vec<DiffOp> {
-    let na: Vec<String> = a
-        .iter()
-        .map(|s| normalize_diff_line(s, ignore_case, ignore_ws))
-        .collect();
-    let nb: Vec<String> = b
-        .iter()
-        .map(|s| normalize_diff_line(s, ignore_case, ignore_ws))
-        .collect();
+    let mut intern: HashMap<Cow<'_, str>, u32> = HashMap::with_capacity(a.len() + b.len());
+    let mut na = Vec::with_capacity(a.len());
+    let mut nb = Vec::with_capacity(b.len());
+    if !ignore_case && !ignore_ws {
+        for s in a {
+            na.push(intern_line(&mut intern, Cow::Borrowed(s.as_str())));
+        }
+        for s in b {
+            nb.push(intern_line(&mut intern, Cow::Borrowed(s.as_str())));
+        }
+    } else {
+        for s in a {
+            na.push(intern_line(
+                &mut intern,
+                Cow::Owned(normalize_diff_line(s, ignore_case, ignore_ws)),
+            ));
+        }
+        for s in b {
+            nb.push(intern_line(
+                &mut intern,
+                Cow::Owned(normalize_diff_line(s, ignore_case, ignore_ws)),
+            ));
+        }
+    }
 
     let mut prefix = 0usize;
     while prefix < na.len() && prefix < nb.len() && na[prefix] == nb[prefix] {
@@ -54,7 +82,15 @@ pub fn compute_diff_ops(
     let mid_a = &na[prefix..na.len() - suffix];
     let mid_b = &nb[prefix..nb.len() - suffix];
     if !mid_a.is_empty() || !mid_b.is_empty() {
-        myers_hirschberg(mid_a, mid_b, prefix, prefix, &mut ops);
+        let mut vf = Vec::new();
+        let mut vb = Vec::new();
+        if mid_a.len().checked_mul(mid_b.len()).is_none_or(|p| p > 4096) {
+            let offset = mid_a.len() + mid_b.len() + 1;
+            let vec_len = offset * 2 + 3;
+            vf.resize(vec_len, 0);
+            vb.resize(vec_len, 0);
+        }
+        myers_hirschberg(mid_a, mid_b, prefix, prefix, &mut ops, &mut vf, &mut vb);
     }
 
     for k in 0..suffix {
@@ -64,11 +100,13 @@ pub fn compute_diff_ops(
 }
 
 fn myers_hirschberg(
-    a: &[String],
-    b: &[String],
+    a: &[u32],
+    b: &[u32],
     off_a: usize,
     off_b: usize,
     ops: &mut Vec<DiffOp>,
+    vf: &mut [isize],
+    vb: &mut [isize],
 ) {
     let n = a.len();
     let m = b.len();
@@ -86,7 +124,7 @@ fn myers_hirschberg(
     }
 
     // Small-slice fast path using compact DP (at most 64x64 = 4KB)
-    if n * m <= 4096 {
+    if n.checked_mul(m).is_some_and(|p| p <= 4096) {
         let mut dp = vec![0usize; (n + 1) * (m + 1)];
         let stride = m + 1;
         for i in (0..n).rev() {
@@ -125,9 +163,9 @@ fn myers_hirschberg(
     }
 
     // Linear-space Myers middle snake
-    if let Some((x, y, u, v)) = find_middle_snake(a, b) {
+    if let Some((x, y, u, v)) = find_middle_snake(a, b, vf, vb) {
         if x > 0 || y > 0 {
-            myers_hirschberg(&a[..x], &b[..y], off_a, off_b, ops);
+            myers_hirschberg(&a[..x], &b[..y], off_a, off_b, ops, vf, vb);
         }
         let mut sx = x;
         let mut sy = y;
@@ -137,7 +175,7 @@ fn myers_hirschberg(
             sy += 1;
         }
         if u < n || v < m {
-            myers_hirschberg(&a[u..], &b[v..], off_a + u, off_b + v, ops);
+            myers_hirschberg(&a[u..], &b[v..], off_a + u, off_b + v, ops, vf, vb);
         }
     } else {
         // Fallback when edit distance exceeds practical Myers bound
@@ -150,7 +188,12 @@ fn myers_hirschberg(
     }
 }
 
-fn find_middle_snake(a: &[String], b: &[String]) -> Option<(usize, usize, usize, usize)> {
+fn find_middle_snake(
+    a: &[u32],
+    b: &[u32],
+    vf: &mut [isize],
+    vb: &mut [isize],
+) -> Option<(usize, usize, usize, usize)> {
     let n = a.len() as isize;
     let m = b.len() as isize;
     let delta = n - m;
@@ -158,9 +201,11 @@ fn find_middle_snake(a: &[String], b: &[String]) -> Option<(usize, usize, usize,
     let max_d = ((n + m + 1) / 2).min(16_384);
     let offset = (n + m + 1) as usize;
     let vec_len = offset * 2 + 3;
-
-    let mut vf = vec![0isize; vec_len];
-    let mut vb = vec![0isize; vec_len];
+    if vf.len() < vec_len || vb.len() < vec_len {
+        return None;
+    }
+    vf[..vec_len].fill(0);
+    vb[..vec_len].fill(0);
 
     vf[offset + 1] = 0;
     vb[offset + 1] = 0;

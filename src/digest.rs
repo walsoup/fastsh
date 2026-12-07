@@ -129,7 +129,7 @@ pub struct Chunk {
     pub byte_end: usize,
 }
 
-fn parse_atx_heading(line: &str) -> Option<(u8, String)> {
+fn atx_heading(line: &str) -> Option<(u8, &str)> {
     let trimmed = line.trim_end_matches('\r').trim_start_matches(' ');
     if line.len() - line.trim_start_matches(' ').len() > 3 {
         return None;
@@ -146,7 +146,53 @@ fn parse_atx_heading(line: &str) -> Option<(u8, String)> {
     if title.is_empty() {
         return None;
     }
-    Some((hashes as u8, title.to_string()))
+    Some((hashes as u8, title))
+}
+
+fn parse_atx_heading(line: &str) -> Option<(u8, String)> {
+    atx_heading(line).map(|(level, title)| (level, title.to_string()))
+}
+
+fn is_atx_heading(line: &str) -> bool {
+    atx_heading(line).is_some()
+}
+
+struct ClassTally {
+    non_empty_cnt: usize,
+    chatter_or_pass: usize,
+    crit_cnt: usize,
+    heading_cnt: usize,
+    code_sym_cnt: usize,
+    pipe_rows: usize,
+    has_diff_git: bool,
+    has_diff_minus: bool,
+    has_diff_plus: bool,
+    has_diff_hunk: bool,
+}
+
+/// True once further lines cannot change `classify_doc`'s result.
+/// Counters that feed BuildLog / Diff / table / code are frozen after line index 399,
+/// except `non_empty_cnt` (capped at 200) which can still pull a table ratio under 60%.
+fn kind_settled(idx: usize, t: &ClassTally, max_csv: usize, kind_hint: Option<&str>) -> bool {
+    if idx < 399 {
+        return false;
+    }
+    if t.chatter_or_pass >= 5 || (t.crit_cnt >= 2 && t.chatter_or_pass >= 2) {
+        return true;
+    }
+    if t.has_diff_git || (t.has_diff_minus && t.has_diff_plus && t.has_diff_hunk) {
+        return true;
+    }
+    if kind_hint == Some("csv") {
+        return true;
+    }
+    let sample = t.non_empty_cnt.min(200);
+    let table = sample >= 4
+        && (t.pipe_rows * 100 / sample >= 60 || max_csv * 100 / sample >= 60);
+    if table && t.non_empty_cnt < 200 {
+        return false;
+    }
+    table || t.heading_cnt >= 2
 }
 
 fn is_boilerplate_heading(heading_text: &str) -> bool {
@@ -195,17 +241,19 @@ pub(crate) fn classify_doc(text: &str, kind_hint: Option<&str>) -> DocKind {
         }
     }
 
-    let mut non_empty_cnt = 0usize;
-    let mut chatter_or_pass = 0usize;
-    let mut crit_cnt = 0usize;
-    let mut heading_cnt = 0usize;
-    let mut code_sym_cnt = 0usize;
-    let mut pipe_rows = 0usize;
+    let mut t = ClassTally {
+        non_empty_cnt: 0,
+        chatter_or_pass: 0,
+        crit_cnt: 0,
+        heading_cnt: 0,
+        code_sym_cnt: 0,
+        pipe_rows: 0,
+        has_diff_git: false,
+        has_diff_minus: false,
+        has_diff_plus: false,
+        has_diff_hunk: false,
+    };
     let mut csv_cols: HashMap<usize, usize> = HashMap::new();
-    let mut has_diff_git = false;
-    let mut has_diff_minus = false;
-    let mut has_diff_plus = false;
-    let mut has_diff_hunk = false;
 
     let mut ft = FenceTracker::default();
     for (idx, raw) in text.lines().enumerate() {
@@ -213,66 +261,75 @@ pub(crate) fn classify_doc(text: &str, kind_hint: Option<&str>) -> DocKind {
         let tr = line.trim();
         if tr.is_empty() {
             ft.feed_line(line);
-            continue;
-        }
-        non_empty_cnt += 1;
+        } else {
+            t.non_empty_cnt += 1;
 
-        if idx < 400 {
-            if output::is_build_chatter(tr) || output::is_passing_test_line(tr) {
-                chatter_or_pass += 1;
-            } else if output::is_critical_signal_line(tr) {
-                crit_cnt += 1;
+            if idx < 400 {
+                if output::is_build_chatter(tr) || output::is_passing_test_line(tr) {
+                    t.chatter_or_pass += 1;
+                } else if output::is_critical_signal_line(tr) {
+                    t.crit_cnt += 1;
+                }
+                if tr.starts_with("diff --git ") {
+                    t.has_diff_git = true;
+                } else if tr.starts_with("--- ") {
+                    t.has_diff_minus = true;
+                } else if tr.starts_with("+++ ") {
+                    t.has_diff_plus = true;
+                } else if tr.starts_with("@@ ") {
+                    t.has_diff_hunk = true;
+                }
             }
-            if tr.starts_with("diff --git ") {
-                has_diff_git = true;
-            } else if tr.starts_with("--- ") {
-                has_diff_minus = true;
-            } else if tr.starts_with("+++ ") {
-                has_diff_plus = true;
-            } else if tr.starts_with("@@ ") {
-                has_diff_hunk = true;
-            }
-        }
 
-        let in_fence = ft.feed_line(line);
-        if !in_fence {
-            if parse_atx_heading(line).is_some() {
-                heading_cnt += 1;
-            } else if idx < 300 && builtins_code::looks_like_code_symbol(line) {
-                code_sym_cnt += 1;
-            }
-            if idx < 200 {
-                if tr.starts_with('|') && tr.ends_with('|') && tr.matches('|').count() >= 3 {
-                    pipe_rows += 1;
-                } else {
-                    let commas = tr.matches(',').count();
-                    if commas >= 2 {
-                        *csv_cols.entry(commas).or_insert(0) += 1;
+            let in_fence = ft.feed_line(line);
+            if !in_fence {
+                if is_atx_heading(line) {
+                    t.heading_cnt += 1;
+                } else if idx < 300 && builtins_code::looks_like_code_symbol(line) {
+                    t.code_sym_cnt += 1;
+                }
+                if idx < 200 {
+                    if tr.starts_with('|') && tr.ends_with('|') && tr.matches('|').count() >= 3 {
+                        t.pipe_rows += 1;
+                    } else {
+                        let commas = tr.matches(',').count();
+                        if commas >= 2 {
+                            *csv_cols.entry(commas).or_insert(0) += 1;
+                        }
                     }
                 }
             }
         }
+        if kind_settled(
+            idx,
+            &t,
+            csv_cols.values().copied().max().unwrap_or(0),
+            kind_hint,
+        ) {
+            break;
+        }
     }
 
-    if chatter_or_pass >= 5 || (crit_cnt >= 2 && chatter_or_pass >= 2) {
+    if t.chatter_or_pass >= 5 || (t.crit_cnt >= 2 && t.chatter_or_pass >= 2) {
         return DocKind::BuildLog;
     }
-    if has_diff_git || (has_diff_minus && has_diff_plus && has_diff_hunk) {
+    if t.has_diff_git || (t.has_diff_minus && t.has_diff_plus && t.has_diff_hunk) {
         return DocKind::Diff;
     }
 
-    let sample_non_empty = non_empty_cnt.min(200);
+    let sample_non_empty = t.non_empty_cnt.min(200);
     let max_csv = csv_cols.values().copied().max().unwrap_or(0);
     if kind_hint == Some("csv")
         || (sample_non_empty >= 4
-            && (pipe_rows * 100 / sample_non_empty >= 60 || max_csv * 100 / sample_non_empty >= 60))
+            && (t.pipe_rows * 100 / sample_non_empty >= 60
+                || max_csv * 100 / sample_non_empty >= 60))
     {
         return DocKind::Table;
     }
-    if heading_cnt >= 2 {
+    if t.heading_cnt >= 2 {
         return DocKind::Markdown;
     }
-    if code_sym_cnt >= 3 && kind_hint != Some("md") {
+    if t.code_sym_cnt >= 3 && kind_hint != Some("md") {
         return DocKind::Code;
     }
     DocKind::Flat
@@ -284,7 +341,46 @@ fn is_anchor_glyph(s: &str) -> bool {
 
 /// Strips inline Markdown links `[label](url) -> label` (handling backtick labels and balanced
 /// parens/brackets) and optionally removes bare anchor glyph links such as `[§](#...)`.
+fn collapse_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut first = true;
+    for part in s.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push_str(part);
+    }
+    out
+}
+
+fn strip_trailing_anchor_glyphs(collapsed: &mut String) {
+    loop {
+        let end = collapsed.trim_end().len();
+        collapsed.truncate(end);
+        let rest_len = collapsed
+            .strip_suffix(" §")
+            .or_else(|| collapsed.strip_suffix(" ¶"))
+            .map(|rest| rest.len());
+        if let Some(rest_len) = rest_len {
+            collapsed.truncate(rest_len);
+        } else if is_anchor_glyph(collapsed) {
+            collapsed.clear();
+            break;
+        } else {
+            break;
+        }
+    }
+}
+
 fn strip_md_links_inline(s: &str, drop_bare_anchors: bool) -> String {
+    if !s.contains('[') {
+        let mut collapsed = collapse_whitespace(s);
+        if drop_bare_anchors {
+            strip_trailing_anchor_glyphs(&mut collapsed);
+        }
+        return collapsed;
+    }
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
@@ -314,19 +410,9 @@ fn strip_md_links_inline(s: &str, drop_bare_anchors: bool) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    let mut collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut collapsed = collapse_whitespace(&out);
     if drop_bare_anchors {
-        loop {
-            let trimmed = collapsed.trim_end();
-            if let Some(rest) = trimmed.strip_suffix(" §").or_else(|| trimmed.strip_suffix(" ¶")) {
-                collapsed = rest.trim_end().to_string();
-            } else if is_anchor_glyph(trimmed) {
-                collapsed.clear();
-                break;
-            } else {
-                break;
-            }
-        }
+        strip_trailing_anchor_glyphs(&mut collapsed);
     }
     collapsed
 }
@@ -969,6 +1055,176 @@ fn format_section_index(
     }
 }
 
+struct QueryTfScratch {
+    raw: String,
+    full: String,
+    part: String,
+    low: String,
+}
+
+fn bump_query_tf(token: &str, index: &HashMap<&str, usize>, tf: &mut [f64], weight: f64) {
+    if let Some(&i) = index.get(token) {
+        tf[i] += weight;
+    }
+}
+
+fn lower_into(raw: &str, dest: &mut String) {
+    dest.clear();
+    if raw.is_ascii() {
+        dest.extend(raw.bytes().map(|b| b.to_ascii_lowercase() as char));
+    } else {
+        for ch in raw.chars() {
+            for c in ch.to_lowercase() {
+                dest.push(c);
+            }
+        }
+    }
+}
+
+fn char_len_fast(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().count()
+    }
+}
+
+fn flush_ident_part(
+    part: &mut String,
+    low: &mut String,
+    full_lower: &str,
+    index: &HashMap<&str, usize>,
+    tf: &mut [f64],
+    weight: f64,
+) -> usize {
+    if part.is_empty() {
+        return 0;
+    }
+    lower_into(part, low);
+    part.clear();
+    if char_len_fast(low) >= 2 && low.as_str() != full_lower {
+        bump_query_tf(low, index, tf, weight);
+        1
+    } else {
+        0
+    }
+}
+
+fn feed_ident(
+    scratch: &mut QueryTfScratch,
+    index: &HashMap<&str, usize>,
+    tf: &mut [f64],
+    weight: f64,
+) -> usize {
+    let raw_is_ascii = scratch.raw.is_ascii();
+    let has_underscore = scratch.raw.as_bytes().contains(&b'_');
+    let has_upper = scratch.raw.bytes().any(|b| b.is_ascii_uppercase());
+    if raw_is_ascii && !has_upper && !has_underscore {
+        if scratch.raw.len() >= 2 {
+            bump_query_tf(&scratch.raw, index, tf, weight);
+            return 1;
+        }
+        return 0;
+    }
+
+    lower_into(&scratch.raw, &mut scratch.full);
+    let mut emitted = 0usize;
+    if char_len_fast(&scratch.full) >= 2 || !raw_is_ascii {
+        emitted += 1;
+        bump_query_tf(&scratch.full, index, tf, weight);
+    }
+    if !has_underscore && !has_upper {
+        return emitted;
+    }
+
+    scratch.part.clear();
+    let mut chars = scratch.raw.chars().peekable();
+    let mut prev: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        if ch == '_' {
+            emitted += flush_ident_part(
+                &mut scratch.part,
+                &mut scratch.low,
+                &scratch.full,
+                index,
+                tf,
+                weight,
+            );
+            prev = Some(ch);
+            continue;
+        }
+        if let Some(p) = prev {
+            if !scratch.part.is_empty() {
+                let next_lower = chars.peek().is_some_and(|n| n.is_lowercase());
+                let camel_split = (p.is_lowercase() && ch.is_uppercase())
+                    || (p.is_uppercase() && ch.is_uppercase() && next_lower)
+                    || (p.is_alphabetic() != ch.is_alphabetic());
+                if camel_split {
+                    emitted += flush_ident_part(
+                        &mut scratch.part,
+                        &mut scratch.low,
+                        &scratch.full,
+                        index,
+                        tf,
+                        weight,
+                    );
+                }
+            }
+        }
+        scratch.part.push(ch);
+        prev = Some(ch);
+    }
+    emitted += flush_ident_part(
+        &mut scratch.part,
+        &mut scratch.low,
+        &scratch.full,
+        index,
+        tf,
+        weight,
+    );
+    emitted
+}
+
+fn accumulate_query_tf(
+    text: &str,
+    index: &HashMap<&str, usize>,
+    tf: &mut [f64],
+    weight: f64,
+    scratch: &mut QueryTfScratch,
+) -> usize {
+    let mut emitted = 0usize;
+    scratch.raw.clear();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            scratch.raw.push(ch);
+        } else if !scratch.raw.is_empty() {
+            emitted += feed_ident(scratch, index, tf, weight);
+            scratch.raw.clear();
+        }
+    }
+    if !scratch.raw.is_empty() {
+        emitted += feed_ident(scratch, index, tf, weight);
+        scratch.raw.clear();
+    }
+    emitted
+}
+
+fn contains_query_phrase(hay: &str, query: &str) -> bool {
+    let q = query.trim();
+    if q.is_ascii() {
+        if q.len() < 3 || hay.len() < q.len() {
+            return false;
+        }
+        let nb = q.as_bytes();
+        return hay
+            .as_bytes()
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    let q_low = q.to_lowercase();
+    q_low.len() >= 3 && hay.to_lowercase().contains(&q_low)
+}
+
 pub(crate) fn extract_query_chunks(
     text: &str,
     query: &str,
@@ -997,53 +1253,69 @@ pub(crate) fn extract_query_chunks(
         return res;
     }
 
-    let n_docs = sub_chunks.len() as f64;
-    let mut chunk_tfs: Vec<(HashMap<String, f64>, usize)> = Vec::with_capacity(sub_chunks.len());
-    let mut df: HashMap<String, usize> = HashMap::new();
+    let k = terms.len();
+    let n_docs_usize = sub_chunks.len();
+    let n_docs = n_docs_usize as f64;
+    let mut term_index: HashMap<&str, usize> = HashMap::with_capacity(k);
+    for (i, term) in terms.iter().enumerate() {
+        term_index.insert(term.as_str(), i);
+    }
+    let mut tf = vec![0.0f64; n_docs_usize * k];
+    let mut doc_lens = Vec::with_capacity(n_docs_usize);
+    let mut df = vec![0usize; k];
     let mut total_len = 0usize;
+    let mut scratch = QueryTfScratch {
+        raw: String::new(),
+        full: String::new(),
+        part: String::new(),
+        low: String::new(),
+    };
 
-    for c in &sub_chunks {
-        let mut counts: HashMap<String, f64> = HashMap::new();
-        let body_toks = tokenize_bm25(&text[c.byte_start..c.byte_end]);
-        let doc_len = body_toks.len().max(1);
-        total_len += doc_len;
-        for tok in body_toks {
-            *counts.entry(tok).or_insert(0.0) += 1.0;
-        }
+    for (ci, c) in sub_chunks.iter().enumerate() {
+        let slot = &mut tf[ci * k..(ci + 1) * k];
+        let doc_len = accumulate_query_tf(
+            &text[c.byte_start..c.byte_end],
+            &term_index,
+            slot,
+            1.0,
+            &mut scratch,
+        )
+        .max(1);
         if !c.breadcrumb.is_empty() {
-            for tok in tokenize_bm25(&c.breadcrumb) {
-                *counts.entry(tok).or_insert(0.0) += 2.5;
+            accumulate_query_tf(&c.breadcrumb, &term_index, slot, 2.5, &mut scratch);
+        }
+        total_len += doc_len;
+        for (i, &count) in slot.iter().enumerate() {
+            if count > 0.0 {
+                df[i] += 1;
             }
         }
-        for term in counts.keys() {
-            *df.entry(term.clone()).or_insert(0) += 1;
-        }
-        chunk_tfs.push((counts, doc_len));
+        doc_lens.push(doc_len);
     }
 
     let avg_len = (total_len as f64 / n_docs).max(1.0);
-    let q_low = query.trim().to_lowercase();
-    let mut scored: Vec<(usize, f64)> = Vec::with_capacity(sub_chunks.len());
+    let mut scored: Vec<(usize, f64)> = Vec::with_capacity(n_docs_usize);
 
-    for (idx, (counts, doc_len)) in chunk_tfs.iter().enumerate() {
+    for (idx, &doc_len) in doc_lens.iter().enumerate() {
+        let slot = &tf[idx * k..(idx + 1) * k];
         let mut score = 0.0f64;
-        for term in &terms {
-            let Some(&tf) = counts.get(term) else {
+        for ti in 0..k {
+            let tfv = slot[ti];
+            if tfv <= 0.0 {
                 continue;
-            };
-            let term_df = df.get(term).copied().unwrap_or(1) as f64;
+            }
+            let term_df = if df[ti] == 0 { 1.0 } else { df[ti] as f64 };
             let idf = ((n_docs - term_df + 0.5) / (term_df + 0.5) + 1.0).ln().max(0.1);
             let k1 = 1.2;
             let b = 0.75;
-            let denom = tf + k1 * (1.0 - b + b * (*doc_len as f64 / avg_len));
-            score += idf * (tf * (k1 + 1.0)) / denom;
+            let denom = tfv + k1 * (1.0 - b + b * (doc_len as f64 / avg_len));
+            score += idf * (tfv * (k1 + 1.0)) / denom;
         }
         if score > 0.0 {
-            if q_low.len() >= 3
-                && text[sub_chunks[idx].byte_start..sub_chunks[idx].byte_end]
-                    .to_lowercase()
-                    .contains(&q_low)
-            {
+            if contains_query_phrase(
+                &text[sub_chunks[idx].byte_start..sub_chunks[idx].byte_end],
+                query,
+            ) {
                 score += 2.0;
             }
             if sub_chunks[idx].is_boilerplate {
