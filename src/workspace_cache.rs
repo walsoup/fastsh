@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
@@ -29,6 +30,11 @@ const MAX_CACHE_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_SINGLE_CACHED_FILE_BYTES: usize = 512 * 1024;
 const MAX_CACHED_TREE_ENTRIES: usize = 50_000;
 const MAX_WATCHED_ROOTS: usize = 8;
+/// Number of content-LRU shards. Each shard enforces
+/// `MAX_CACHE_CONTENT_BYTES / CONTENT_SHARDS` (1 MiB), so the sum across
+/// shards can never exceed the 64 MiB global cap.
+const CONTENT_SHARDS: usize = 64;
+const MAX_CANONICAL_CACHE_ENTRIES: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub struct CachedFileEntry {
@@ -176,6 +182,113 @@ impl ContentLru {
     }
 }
 
+/// Fast 64-bit FNV-1a hash used for shard selection on normalized keys.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn content_shard_index(key: &str) -> usize {
+    (fnv1a64(key.as_bytes()) & (CONTENT_SHARDS as u64 - 1)) as usize
+}
+
+/// 64-shard content LRU. Each shard is a [`ContentLru`] capped at
+/// `MAX_CACHE_CONTENT_BYTES / CONTENT_SHARDS` bytes (1 MiB), so the global
+/// 64 MiB cap and `MAX_SINGLE_CACHED_FILE_BYTES` are both strictly enforced
+/// while parallel readers only contend on their own shard's lock.
+struct ShardedContentLru {
+    shards: Box<[RwLock<ContentLru>]>,
+}
+
+impl ShardedContentLru {
+    fn new() -> Self {
+        Self {
+            shards: (0..CONTENT_SHARDS)
+                .map(|_| RwLock::new(ContentLru::new(MAX_CACHE_CONTENT_BYTES / CONTENT_SHARDS)))
+                .collect(),
+        }
+    }
+
+    fn get_if_matching(&self, key: &str, size: u64, mtime_ns: u128) -> Option<Arc<Vec<u8>>> {
+        self.shards[content_shard_index(key)]
+            .read()
+            .get_if_matching(key, size, mtime_ns)
+    }
+
+    fn get_unchecked(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+        self.shards[content_shard_index(key)].read().get_unchecked(key)
+    }
+
+    fn insert(&self, key: String, size: u64, mtime_ns: u128, bytes: Arc<Vec<u8>>) {
+        let idx = content_shard_index(&key);
+        self.shards[idx].write().insert(key, size, mtime_ns, bytes);
+    }
+
+    fn remove(&self, key: &str) {
+        self.shards[content_shard_index(key)].write().remove(key);
+    }
+
+    fn remove_under(&self, prefix: &str) {
+        // Keys under a prefix hash across all shards, so visit every shard.
+        for shard in self.shards.iter() {
+            shard.write().remove_under(prefix);
+        }
+    }
+
+    fn clear(&self) {
+        for shard in self.shards.iter() {
+            shard.write().clear();
+        }
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.shards.iter().map(|s| s.read().total_bytes).sum()
+    }
+}
+
+/// Per-shard hit/miss counters, cache-line padded to avoid false sharing.
+#[repr(align(64))]
+struct ShardCounter {
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+thread_local! {
+    static LRU_KEY_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Normalizes `p` into `out` (cleared first) exactly as [`lru_key`] does,
+/// reusing the caller's buffer instead of allocating a fresh `String`.
+fn lru_key_into(p: &Path, out: &mut String) {
+    out.clear();
+    let s = p.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        out.push_str(r"\\");
+        for c in unc.chars() {
+            out.push(if c == '/' { '\\' } else { c.to_ascii_lowercase() });
+        }
+        return;
+    }
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    for c in stripped.chars() {
+        out.push(if c == '/' { '\\' } else { c.to_ascii_lowercase() });
+    }
+}
+
+/// Runs `f` with the normalized LRU key for `p` held in a thread-local
+/// reusable scratch buffer, so read lookups allocate no heap `String`.
+fn with_lru_key<R>(p: &Path, f: impl FnOnce(&str) -> R) -> R {
+    LRU_KEY_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        lru_key_into(p, &mut buf);
+        f(&buf)
+    })
+}
+
 pub struct DirWatcher {
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -207,9 +320,9 @@ pub struct WorkspaceCache {
     enabled: AtomicBool,
     trees: Mutex<HashMap<TreeKey, Arc<TreeRecord>>>,
     watchers: Mutex<VecDeque<(PathBuf, Arc<DirWatcher>)>>,
-    contents: RwLock<ContentLru>,
-    hits: AtomicU64,
-    misses: AtomicU64,
+    contents: ShardedContentLru,
+    canonical_cache: RwLock<HashMap<PathBuf, PathBuf>>,
+    shard_counters: Box<[ShardCounter]>,
 }
 
 static WORKSPACE_CACHE: OnceLock<WorkspaceCache> = OnceLock::new();
@@ -224,25 +337,40 @@ pub fn global() -> &'static WorkspaceCache {
             enabled: AtomicBool::new(!disabled),
             trees: Mutex::new(HashMap::new()),
             watchers: Mutex::new(VecDeque::new()),
-            contents: RwLock::new(ContentLru::new(MAX_CACHE_CONTENT_BYTES)),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
+            contents: ShardedContentLru::new(),
+            canonical_cache: RwLock::new(HashMap::new()),
+            shard_counters: (0..CONTENT_SHARDS)
+                .map(|_| ShardCounter {
+                    hits: AtomicU64::new(0),
+                    misses: AtomicU64::new(0),
+                })
+                .collect(),
         }
     })
 }
 
 fn lru_key(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-        return format!("\\\\{}", unc.replace('/', "\\").to_ascii_lowercase());
+    let mut s = String::new();
+    lru_key_into(p, &mut s);
+    s
+}
+
+/// Fresh (uncached) canonicalization. The `bool` reports whether
+/// `canonicalize_clean` succeeded, i.e. the path existed and the result is
+/// safe to memoize; fallback results for missing paths are never cached so
+/// a path created later canonicalizes correctly on the next call.
+fn canonical_key_uncached(p: &Path) -> (PathBuf, bool) {
+    match crate::shell::canonicalize_clean(p) {
+        Ok(clean) => (
+            PathBuf::from(clean.to_string_lossy().replace('/', "\\")),
+            true,
+        ),
+        Err(_) => (PathBuf::from(p.to_string_lossy().replace('/', "\\")), false),
     }
-    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    stripped.replace('/', "\\").to_ascii_lowercase()
 }
 
 fn canonical_key(p: &Path) -> PathBuf {
-    let clean = crate::shell::canonicalize_clean(p).unwrap_or_else(|_| p.to_path_buf());
-    PathBuf::from(clean.to_string_lossy().replace('/', "\\"))
+    canonical_key_uncached(p).0
 }
 
 fn paths_ci_prefix(candidate: &Path, root: &Path) -> bool {
@@ -274,6 +402,55 @@ impl WorkspaceCache {
         self.enabled.load(Ordering::Relaxed)
     }
 
+    /// Cached [`canonical_key`]: repeated calls for the same input path skip
+    /// the Win32 `fs::canonicalize` syscall. Entries are pruned on every
+    /// mutation/invalidation path (see `prune_canonical_cache` callers) and
+    /// only successful canonicalizations of existing paths are stored.
+    fn canonical_key_cached(&self, p: &Path) -> PathBuf {
+        if let Some(cached) = self.canonical_cache.read().get(p).cloned() {
+            return cached;
+        }
+        let (canon, existed) = canonical_key_uncached(p);
+        if existed {
+            let mut map = self.canonical_cache.write();
+            if map.len() >= MAX_CANONICAL_CACHE_ENTRIES {
+                map.clear();
+            }
+            map.insert(p.to_path_buf(), canon.clone());
+        }
+        canon
+    }
+
+    /// Drops canonical-cache entries for `targets` themselves and anything
+    /// underneath them (by input key or by resolved value), preserving
+    /// symlink/mutation freshness after structural changes.
+    fn prune_canonical_cache(&self, targets: &[&Path]) {
+        if targets.is_empty() {
+            return;
+        }
+        self.canonical_cache.write().retain(|k, v| {
+            !targets
+                .iter()
+                .any(|t| paths_ci_prefix(k, t) || paths_ci_prefix(v, t))
+        });
+    }
+
+    fn shard_for_path(&self, p: &Path) -> usize {
+        content_shard_index(&p.to_string_lossy())
+    }
+
+    fn record_hit(&self, shard: usize) {
+        self.shard_counters[shard & (CONTENT_SHARDS - 1)]
+            .hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_miss(&self, shard: usize) {
+        self.shard_counters[shard & (CONTENT_SHARDS - 1)]
+            .misses
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     #[allow(dead_code)]
     pub fn set_enabled(&self, val: bool) {
         self.enabled.store(val, Ordering::Relaxed);
@@ -289,7 +466,8 @@ impl WorkspaceCache {
         while let Some((_, dw)) = w.pop_front() {
             dw.stop();
         }
-        self.contents.write().clear();
+        self.contents.clear();
+        self.canonical_cache.write().clear();
     }
 
     #[allow(dead_code)]
@@ -308,7 +486,8 @@ impl WorkspaceCache {
             }
         }
         *w = kept;
-        self.contents.write().remove_under(&lru_key(&key_root));
+        self.prune_canonical_cache(&[root, key_root.as_path()]);
+        with_lru_key(&key_root, |k| self.contents.remove_under(k));
     }
 
     pub fn invalidate_file_mutation(&self, path: &Path, created_or_deleted: bool) {
@@ -316,11 +495,9 @@ impl WorkspaceCache {
             return;
         }
         let canon = canonical_key(path);
-        {
-            let mut lru = self.contents.write();
-            lru.remove(&lru_key(path));
-            lru.remove(&lru_key(&canon));
-        }
+        self.prune_canonical_cache(&[path, canon.as_path()]);
+        with_lru_key(path, |k| self.contents.remove(k));
+        with_lru_key(&canon, |k| self.contents.remove(k));
         let name = canon
             .file_name()
             .and_then(|n| n.to_str())
@@ -359,9 +536,9 @@ impl WorkspaceCache {
             }
         }
         drop(trees);
-        let mut lru = self.contents.write();
-        lru.remove_under(&lru_key(path));
-        lru.remove_under(&lru_key(&canon));
+        self.prune_canonical_cache(&[path, canon.as_path()]);
+        with_lru_key(path, |k| self.contents.remove_under(k));
+        with_lru_key(&canon, |k| self.contents.remove_under(k));
     }
 
     /// Starts or attaches an active watcher before beginning a tree walk, capturing its epoch.
@@ -369,7 +546,7 @@ impl WorkspaceCache {
         if !self.is_enabled() {
             return None;
         }
-        let canon_root = canonical_key(root);
+        let canon_root = self.canonical_key_cached(root);
         if !canon_root.is_dir() {
             return None;
         }
@@ -393,11 +570,12 @@ impl WorkspaceCache {
             return None;
         }
         let key = TreeKey {
-            root: canonical_key(root),
+            root: self.canonical_key_cached(root),
             hidden,
             no_ignore,
             max_depth,
         };
+        let counter_shard = self.shard_for_path(&key.root);
         let current_epoch = {
             let watchers = self.watchers.lock();
             watchers
@@ -413,18 +591,18 @@ impl WorkspaceCache {
         };
 
         let Some(watcher_epoch) = current_epoch else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
+            self.record_miss(counter_shard);
             return None;
         };
 
         let guard = self.trees.lock();
         if let Some(rec) = guard.get(&key) {
             if !rec.dirty.load(Ordering::Acquire) && rec.watcher_epoch == watcher_epoch {
-                self.hits.fetch_add(1, Ordering::Relaxed);
+                self.record_hit(counter_shard);
                 return Some(rec.clone());
             }
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.record_miss(counter_shard);
         None
     }
 
@@ -442,7 +620,7 @@ impl WorkspaceCache {
         if !self.is_enabled() || entries.len() > MAX_CACHED_TREE_ENTRIES {
             return;
         }
-        let canon_root = canonical_key(root);
+        let canon_root = self.canonical_key_cached(root);
         if !canon_root.is_dir() {
             return;
         }
@@ -521,7 +699,8 @@ impl WorkspaceCache {
                 drop(watchers);
                 for old_root in evicted_roots {
                     self.trees.lock().retain(|k, _| k.root != old_root);
-                    self.contents.write().remove_under(&lru_key(&old_root));
+                    self.prune_canonical_cache(&[old_root.as_path()]);
+                    with_lru_key(&old_root, |k| self.contents.remove_under(k));
                 }
                 return ret;
             }
@@ -540,7 +719,8 @@ impl WorkspaceCache {
             drop(watchers);
             for old_root in evicted_roots {
                 self.trees.lock().retain(|k, _| k.root != old_root);
-                self.contents.write().remove_under(&lru_key(&old_root));
+                self.prune_canonical_cache(&[old_root.as_path()]);
+                with_lru_key(&old_root, |k| self.contents.remove_under(k));
             }
             watcher
         }
@@ -551,11 +731,13 @@ impl WorkspaceCache {
         if !self.is_enabled() {
             return None;
         }
-        let key = lru_key(path);
-        let lru = self.contents.read();
-        let hit = lru.get_unchecked(&key)?;
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(hit)
+        with_lru_key(path, |key| {
+            let hit = self.contents.get_unchecked(key);
+            if hit.is_some() {
+                self.record_hit(content_shard_index(key));
+            }
+            hit
+        })
     }
 
     /// Reads file bytes with metadata validation against the hot LRU cache.
@@ -563,25 +745,27 @@ impl WorkspaceCache {
         if !self.is_enabled() {
             return fs::read(path).map(Arc::new);
         }
-        let canon = canonical_key(path);
-        let key = lru_key(&canon);
+        let canon = self.canonical_key_cached(path);
+        let counter_shard = self.shard_for_path(&canon);
         let meta = fs::metadata(&canon)?;
         let (size, mtime_ns) = metadata_sig(&meta);
         if size as usize <= MAX_SINGLE_CACHED_FILE_BYTES {
-            let lru = self.contents.read();
-            if let Some(hit) = lru.get_if_matching(&key, size, mtime_ns) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
+            let hit = with_lru_key(&canon, |key| {
+                self.contents.get_if_matching(key, size, mtime_ns)
+            });
+            if let Some(hit) = hit {
+                self.record_hit(counter_shard);
                 return Ok(hit);
             }
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.record_miss(counter_shard);
         let bytes = Arc::new(fs::read(&canon)?);
         if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
             && memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_none()
         {
-            self.contents
-                .write()
-                .insert(key, size, mtime_ns, bytes.clone());
+            // Miss path only: materialize the owned key to store in the LRU.
+            let key = with_lru_key(&canon, |k| k.to_string());
+            self.contents.insert(key, size, mtime_ns, bytes.clone());
         }
         Ok(bytes)
     }
@@ -591,27 +775,25 @@ impl WorkspaceCache {
         if !self.is_enabled() {
             return fs::read(path).map(Arc::new);
         }
-        let key = lru_key(path);
-        {
-            let lru = self.contents.read();
-            if let Some(hit) = lru.get_unchecked(&key) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(hit);
-            }
+        let counter_shard = self.shard_for_path(path);
+        let hit = with_lru_key(path, |key| self.contents.get_unchecked(key));
+        if let Some(hit) = hit {
+            self.record_hit(counter_shard);
+            return Ok(hit);
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        let file = fs::File::open(path)?;
+        self.record_miss(counter_shard);
+        let mut file = fs::File::open(path)?;
         let meta = file.metadata()?;
         let (size, mtime_ns) = metadata_sig(&meta);
         let mut raw = Vec::with_capacity(size.min(MAX_SINGLE_CACHED_FILE_BYTES as u64) as usize);
-        std::io::Read::read_to_end(&mut std::io::BufReader::new(file), &mut raw)?;
+        std::io::Read::read_to_end(&mut file, &mut raw)?;
         let bytes = Arc::new(raw);
         if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
             && memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_none()
         {
-            self.contents
-                .write()
-                .insert(key, size, mtime_ns, bytes.clone());
+            // Miss path only: materialize the owned key to store in the LRU.
+            let key = with_lru_key(path, |k| k.to_string());
+            self.contents.insert(key, size, mtime_ns, bytes.clone());
         }
         Ok(bytes)
     }
@@ -620,10 +802,10 @@ impl WorkspaceCache {
         if !self.is_enabled() || items.is_empty() {
             return;
         }
-        let mut lru = self.contents.write();
         for (p, size, mtime_ns, bytes) in items {
             if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES {
-                lru.insert(lru_key(&p), size, mtime_ns, bytes);
+                self.contents
+                    .insert(lru_key(&p), size, mtime_ns, bytes);
             }
         }
     }
@@ -631,14 +813,18 @@ impl WorkspaceCache {
     pub fn stats_summary(&self) -> (usize, usize, usize, u64, u64) {
         let tree_count = self.trees.lock().len();
         let entry_count: usize = self.trees.lock().values().map(|r| r.entries.len()).sum();
-        let lru_bytes = self.contents.read().total_bytes;
-        (
-            tree_count,
-            entry_count,
-            lru_bytes,
-            self.hits.load(Ordering::Relaxed),
-            self.misses.load(Ordering::Relaxed),
-        )
+        let lru_bytes = self.contents.total_bytes();
+        let hits: u64 = self
+            .shard_counters
+            .iter()
+            .map(|c| c.hits.load(Ordering::Relaxed))
+            .sum();
+        let misses: u64 = self
+            .shard_counters
+            .iter()
+            .map(|c| c.misses.load(Ordering::Relaxed))
+            .sum();
+        (tree_count, entry_count, lru_bytes, hits, misses)
     }
 }
 
@@ -767,7 +953,8 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
             if returned == 0 {
                 tree_ep_t.fetch_add(1, Ordering::AcqRel);
                 content_ep_t.fetch_add(1, Ordering::AcqRel);
-                global().contents.write().remove_under(&lru_key(&root_t));
+                with_lru_key(&root_t, |k| global().contents.remove_under(k));
+                global().prune_canonical_cache(&[root_t.as_path()]);
                 continue;
             }
 
@@ -799,7 +986,8 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
                 }
                 let rel = OsString::from_wide(&wide_name);
                 let full_changed = root_t.join(&rel);
-                global().contents.write().remove(&lru_key(&full_changed));
+                with_lru_key(&full_changed, |k| global().contents.remove(k));
+                global().prune_canonical_cache(&[full_changed.as_path()]);
                 content_ep_t.fetch_add(1, Ordering::AcqRel);
 
                 let rel_lower = rel.to_string_lossy().to_ascii_lowercase();

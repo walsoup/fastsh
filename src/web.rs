@@ -5,13 +5,14 @@ use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::future::join_all;
 use htmd::node::Node;
 use htmd::element_handler::{ElementHandler, HandlerResult, Handlers};
 use htmd::{Element, HtmlToMarkdown};
+use parking_lot::RwLock;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ETAG, IF_NONE_MATCH, LOCATION};
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -39,13 +40,17 @@ struct MemCacheEntry {
     x_markdown_tokens: Option<String>,
     is_link_hub: bool,
     cache_path: PathBuf,
-    body: String,
+    body: Arc<str>,
+    /// Lazily cached pre-stripped display body (for this entry's requested
+    /// URL with `raw=false, keep_links=false`), avoiding re-running
+    /// `Url::parse` + `is_link_hub` + `strip_doc_links_for_display`.
+    display_body: Option<Arc<str>>,
 }
 
 struct WebRuntime {
     client: Client,
     cache_dir: PathBuf,
-    mem_cache: Mutex<HashMap<String, MemCacheEntry>>,
+    mem_cache: RwLock<HashMap<String, MemCacheEntry>>,
 }
 
 static WEB_RUNTIME: OnceLock<Result<WebRuntime, String>> = OnceLock::new();
@@ -77,7 +82,7 @@ fn web_runtime() -> Result<&'static WebRuntime, String> {
             Ok(WebRuntime {
                 client,
                 cache_dir,
-                mem_cache: Mutex::new(HashMap::new()),
+                mem_cache: RwLock::new(HashMap::new()),
             })
         })
         .as_ref()
@@ -134,7 +139,8 @@ struct CacheMeta {
 
 #[derive(Clone)]
 struct CachedRecord {
-    body: String,
+    body: Arc<str>,
+    display_body: Option<Arc<str>>,
     original_bytes: usize,
     kind: String,
     final_url: String,
@@ -151,22 +157,34 @@ enum CacheLookup {
 }
 
 fn insert_mem_cache(rt: &WebRuntime, key: String, entry: MemCacheEntry) {
-    if let Ok(mut mem) = rt.mem_cache.lock() {
-        if mem.len() >= MAX_MEM_CACHE_ENTRIES && !mem.contains_key(&key) {
-            mem.clear();
+    let mut mem = rt.mem_cache.write();
+    if mem.len() >= MAX_MEM_CACHE_ENTRIES && !mem.contains_key(&key) {
+        mem.clear();
+    }
+    mem.insert(key, entry);
+}
+
+/// Stores a lazily computed display body on an existing mem-cache entry
+/// (first writer wins); a no-op if the entry vanished or already has one.
+fn store_mem_display_body(rt: &WebRuntime, key: &str, display_body: Arc<str>) {
+    let mut mem = rt.mem_cache.write();
+    if let Some(entry) = mem.get_mut(key) {
+        if entry.display_body.is_none() {
+            entry.display_body = Some(display_body);
         }
-        mem.insert(key, entry);
     }
 }
 
 fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
     let key = cache_key(url, raw);
     let now = now_unix_secs();
-    if let Ok(mem) = rt.mem_cache.lock() {
+    {
+        let mem = rt.mem_cache.read();
         if let Some(hit) = mem.get(&key) {
             if now.saturating_sub(hit.ts) < CACHE_TTL_SECS {
                 return CacheLookup::Fresh(CachedRecord {
-                    body: hit.body.clone(),
+                    body: Arc::clone(&hit.body),
+                    display_body: hit.display_body.clone(),
                     original_bytes: hit.original_bytes,
                     kind: hit.kind.clone(),
                     final_url: hit.final_url.clone(),
@@ -179,11 +197,8 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
         }
     }
 
-    // Best-effort cleanup of legacy `.cache` files
-    let legacy_path = rt.cache_dir.join(format!("{key}.cache"));
-    if legacy_path.exists() {
-        let _ = fs::remove_file(&legacy_path);
-    }
+    // Legacy `.cache` cleanup happens only in `write_cache`; stat-ing for it
+    // on every miss here would cost an extra syscall per cache miss.
 
     let meta_path = rt.cache_dir.join(format!("{key}.meta.json"));
     let body_path = rt.cache_dir.join(format!("{key}.txt"));
@@ -206,8 +221,10 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
         meta.final_url
     };
     let orig_b = meta.original_bytes.max(body.len());
+    let body_arc: Arc<str> = Arc::from(body.as_str());
     let rec = CachedRecord {
-        body: body.clone(),
+        body: Arc::clone(&body_arc),
+        display_body: None,
         original_bytes: orig_b,
         kind: meta.kind.clone(),
         final_url: final_url.clone(),
@@ -228,7 +245,8 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
                 x_markdown_tokens: meta.x_markdown_tokens,
                 is_link_hub: meta.is_link_hub,
                 cache_path: body_path,
-                body,
+                body: body_arc,
+                display_body: None,
             },
         );
         CacheLookup::Fresh(rec)
@@ -237,16 +255,21 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
     }
 }
 
-fn read_cached_body_by_path(url: &str, raw: bool, cache_path: Option<&Path>) -> Option<String> {
+fn read_cached_body_by_path(
+    url: &str,
+    raw: bool,
+    cache_path: Option<&Path>,
+) -> Option<Arc<str>> {
     if let Ok(rt) = web_runtime() {
         let key = cache_key(url, raw);
-        if let Ok(mem) = rt.mem_cache.lock() {
-            if let Some(hit) = mem.get(&key) {
-                return Some(hit.body.clone());
-            }
+        let mem = rt.mem_cache.read();
+        if let Some(hit) = mem.get(&key) {
+            return Some(Arc::clone(&hit.body));
         }
     }
-    cache_path.and_then(|p| fs::read_to_string(p).ok())
+    cache_path
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|s| Arc::from(s.as_str()))
 }
 
 pub(crate) fn read_cached_display_body(
@@ -255,10 +278,33 @@ pub(crate) fn read_cached_display_body(
     keep_links: bool,
     cache_path: Option<&Path>,
 ) -> Option<String> {
-    let body = read_cached_body_by_path(url, raw, cache_path)?;
     if raw || keep_links {
-        return Some(body);
+        return read_cached_body_by_path(url, raw, cache_path).map(|b| b.to_string());
     }
+    // Stripped-display mode: on a warm mem-cache hit, reuse (or lazily
+    // compute and cache) the entry's pre-stripped display body so repeated
+    // calls skip `Url::parse` + `is_link_hub` + link stripping entirely.
+    if let Ok(rt) = web_runtime() {
+        let key = cache_key(url, raw);
+        let warm: Option<(Arc<str>, Option<Arc<str>>)> = {
+            let mem = rt.mem_cache.read();
+            mem.get(&key)
+                .map(|hit| (Arc::clone(&hit.body), hit.display_body.clone()))
+        };
+        if let Some((body, display_body)) = warm {
+            if let Some(display) = display_body {
+                return Some(display.to_string());
+            }
+            let base = Url::parse(url).ok();
+            let hub = is_link_hub(url, &body);
+            let stripped = strip_doc_links_for_display(&body, base.as_ref(), hub, false);
+            store_mem_display_body(rt, &key, Arc::from(stripped.as_str()));
+            return Some(stripped);
+        }
+    }
+    // Disk fallback (also when the runtime is unavailable): same stripping
+    // computation as before, without populating the mem cache.
+    let body = read_cached_body_by_path(url, raw, cache_path)?;
     let base = Url::parse(url).ok();
     let hub = is_link_hub(url, &body);
     Some(strip_doc_links_for_display(&body, base.as_ref(), hub, keep_links))
@@ -321,7 +367,8 @@ fn write_cache(
             x_markdown_tokens: x_markdown_tokens.clone(),
             is_link_hub,
             cache_path: body_path.clone(),
-            body: body.to_string(),
+            body: Arc::from(body),
+            display_body: None,
         },
     );
 
@@ -552,13 +599,42 @@ async fn fetch_url_internal(
                     tag.push_str(&format!(" · {tok} tok"));
                 }
                 let orig_b = rec.original_bytes.max(rec.body.len());
+                // The cached display body is computed against the requested
+                // URL; it is provably identical to this fetch's stripping
+                // (final_url base + stored hub) only when there was no
+                // redirect, the entry is Markdown, and links are stripped.
+                // Reuse it (computing and caching it on first use) so
+                // repeated --query/--lines calls skip re-stripping.
+                let can_use_display = is_md && !opts.keep_links && rec.final_url == opts.url;
+                let (md_string, pre_stripped) = if can_use_display {
+                    if let Some(display) = &rec.display_body {
+                        (display.to_string(), true)
+                    } else {
+                        let base = Url::parse(&rec.final_url).ok();
+                        let stripped = strip_doc_links_for_display(
+                            &rec.body,
+                            base.as_ref(),
+                            rec.is_link_hub,
+                            false,
+                        );
+                        store_mem_display_body(
+                            rt,
+                            &cache_key(&opts.url, opts.raw),
+                            Arc::from(stripped.as_str()),
+                        );
+                        (stripped, true)
+                    }
+                } else {
+                    (rec.body.to_string(), false)
+                };
                 return match format_fetched_body_checked(
-                    rec.body,
+                    md_string,
                     &opts,
                     is_md,
                     &rec.final_url,
                     rec.is_link_hub,
                     allow_long_url_in_hints,
+                    pre_stripped,
                 ) {
                     Ok(body) => FetchResult {
                         stdout: ensure_trailing_newline(body),
@@ -708,12 +784,13 @@ async fn fetch_url_internal(
                 web_tag.push_str(&format!(" · {tok} tok"));
             }
             return match format_fetched_body_checked(
-                rec.body,
+                rec.body.to_string(),
                 &opts,
                 is_md,
                 &rec.final_url,
                 rec.is_link_hub,
                 allow_long_url_in_hints,
+                false,
             ) {
                 Ok(out_body) => FetchResult {
                     stdout: ensure_trailing_newline(out_body),
@@ -1022,6 +1099,7 @@ async fn fetch_url_internal(
                     &final_url_str,
                     hub,
                     allow_long_url_in_hints,
+                    false,
                 ) {
                     Ok(out_body) => FetchResult {
                         stdout: ensure_trailing_newline(out_body),
@@ -1114,6 +1192,7 @@ async fn fetch_url_internal(
             &final_url_str,
             hub,
             allow_long_url_in_hints,
+            false,
         ) {
             Ok(out_body) => FetchResult {
                 stdout: ensure_trailing_newline(out_body),
@@ -1373,20 +1452,33 @@ fn strip_leading_title_chars(md: &str) -> usize {
     body.trim().chars().count()
 }
 
+/// Shared HTML-to-Markdown converter. Building a converter registers its
+/// full handler tables, so build it once and reuse it for every fetch;
+/// `OnceLock` sharing requires `HtmlToMarkdown: Sync + Send`, which the
+/// compiler enforces here.
+static HTML_CONVERTER: OnceLock<HtmlToMarkdown> = OnceLock::new();
+
+fn html_converter() -> &'static HtmlToMarkdown {
+    HTML_CONVERTER.get_or_init(|| {
+        HtmlToMarkdown::builder()
+            .skip_tags(vec![
+                "script", "style", "nav", "header", "footer", "aside", "svg", "noscript",
+                "iframe", "template",
+            ])
+            .add_handler(
+                vec![
+                    "div", "section", "ul", "ol", "span", "p", "form", "dialog", "table", "a",
+                    "button",
+                ],
+                SkipHiddenAndChromeHandler,
+            )
+            .build()
+    })
+}
+
 /// Converts HTML to clean, compact Markdown, filtering ARIA/hidden chrome and multi-`<article>` threads cleanly.
 fn distill_html_rich(html: &str) -> Result<DistilledHtml, String> {
-    let converter = HtmlToMarkdown::builder()
-        .skip_tags(vec![
-            "script", "style", "nav", "header", "footer", "aside", "svg", "noscript", "iframe",
-            "template",
-        ])
-        .add_handler(
-            vec![
-                "div", "section", "ul", "ol", "span", "p", "form", "dialog", "table", "a", "button",
-            ],
-            SkipHiddenAndChromeHandler,
-        )
-        .build();
+    let converter = html_converter();
 
     let parsed = converter
         .html_to_tree(html)
@@ -1805,9 +1897,10 @@ fn format_fetched_body_checked(
     final_url: &str,
     link_hub: bool,
     allow_long_url: bool,
+    pre_stripped: bool,
 ) -> Result<String, (i32, String)> {
     let base_parsed = Url::parse(final_url).ok();
-    if is_markdown && !opts.raw {
+    if is_markdown && !opts.raw && !pre_stripped {
         md = strip_doc_links_for_display(&md, base_parsed.as_ref(), link_hub, opts.keep_links);
     }
     let mut section_line_offset = 0usize;
@@ -1870,7 +1963,7 @@ fn format_fetched_body_checked(
 
 #[cfg(test)]
 pub fn format_fetched_body(md: String, opts: &FetchOptions) -> String {
-    match format_fetched_body_checked(md, opts, !opts.raw, &opts.url, false, true) {
+    match format_fetched_body_checked(md, opts, !opts.raw, &opts.url, false, true, false) {
         Ok(s) => s,
         Err((_, msg)) => format!("[{msg}]"),
     }
@@ -2551,7 +2644,7 @@ mod tests {
         let rt = WebRuntime {
             client: Client::new(),
             cache_dir: tmp.clone(),
-            mem_cache: Mutex::new(HashMap::new()),
+            mem_cache: RwLock::new(HashMap::new()),
         };
         let url = "https://split-cache.test/doc";
         let key = cache_key(url, false);
@@ -2577,10 +2670,10 @@ mod tests {
         assert_eq!(fs::read_to_string(&body_path).unwrap(), body_text);
 
         // Clear memory cache to prove disk split-cache read works
-        rt.mem_cache.lock().unwrap().clear();
+        rt.mem_cache.write().clear();
         match read_cache_status(&rt, url, false) {
             CacheLookup::Fresh(rec) => {
-                assert_eq!(rec.body, body_text);
+                assert_eq!(&*rec.body, body_text);
                 assert_eq!(rec.x_markdown_tokens.as_deref(), Some("420"));
                 assert_eq!(rec.cache_path, body_path);
             }
