@@ -864,6 +864,7 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("case_sensitive", Some('s'), Some("case-sensitive")),
     FlagSpec::flag("fixed_strings", Some('F'), Some("fixed-strings")),
     FlagSpec::flag("word_regexp", Some('w'), Some("word-regexp")),
+    FlagSpec::flag("line_regexp", Some('x'), Some("line-regexp")),
     FlagSpec::flag("invert_match", Some('v'), Some("invert-match")),
     FlagSpec::flag("line_number", Some('n'), Some("line-number")),
     FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
@@ -1454,6 +1455,7 @@ pub(super) fn run_search_sync(
     // and `rg` keep extended / literal syntax untouched.
     let basic_regexp = !is_rg && !fixed_strings && !parsed.has("extended_regexp");
     let word_regexp = parsed.has("word_regexp");
+    let line_regexp = parsed.has("line_regexp");
     let invert_match = parsed.has("invert_match");
     let show_line_numbers = match parsed.last_of(&["line_number", "no_line_number"]) {
         Some("line_number") => Some(true),
@@ -1596,6 +1598,7 @@ pub(super) fn run_search_sync(
             fixed_strings,
             case_mode,
             word_regexp,
+            line_regexp,
             hidden,
             no_ignore,
             text_mode,
@@ -1619,6 +1622,9 @@ pub(super) fn run_search_sync(
     case_mode.apply(&mut builder);
     if word_regexp {
         builder.word(true);
+    }
+    if line_regexp {
+        builder.whole_line(true);
     }
     let matcher = builder
         .build_many(matcher_patterns)
@@ -2084,6 +2090,7 @@ fn run_rg_counts(
     fixed_strings: bool,
     case_mode: CaseMode,
     word_regexp: bool,
+    line_regexp: bool,
     hidden: bool,
     no_ignore: bool,
     text_mode: bool,
@@ -2114,8 +2121,11 @@ fn run_rg_counts(
         CaseMode::Sensitive => Some(false),
     };
     let all_ascii = patterns.iter().all(|p| p.is_ascii());
-    let use_ac =
-        fixed_strings && !word_regexp && ac_ci.is_some() && (ac_ci == Some(false) || all_ascii);
+    let use_ac = fixed_strings
+        && !word_regexp
+        && !line_regexp
+        && ac_ci.is_some()
+        && (ac_ci == Some(false) || all_ascii);
     let ac = if use_ac {
         let ci = ac_ci.unwrap();
         Some(
@@ -2137,6 +2147,9 @@ fn run_rg_counts(
                 case_mode.apply(&mut b);
                 if word_regexp {
                     b.word(true);
+                }
+                if line_regexp {
+                    b.whole_line(true);
                 }
                 b.build(pattern)
                     .map_err(|e| (2, format!("rg: invalid pattern '{original}': {e}")))
@@ -3149,6 +3162,53 @@ mod tests {
         }
         let r_q = run_command("grep -q pat f.txt missing.txt", Some(&cwd), None).await.unwrap();
         assert_eq!(r_q.exit_code, 0, "-q with a match still succeeds: {}", r_q.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rg_line_regexp_requires_the_whole_line() {
+        let dir = temp_dir("line_regexp");
+        std::fs::write(dir.join("f.txt"), "foo\nfoobar\n foo \nbar\n").unwrap();
+        std::fs::write(dir.join("lit.txt"), "a.b\naxb\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let r = run_command("rg -N -x foo f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "foo\n");
+
+        let r_long = run_command("rg -N --line-regexp foo f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_long.exit_code, 0, "{}", r_long.stderr);
+        assert_eq!(r_long.stdout, "foo\n");
+
+        let r_alt = run_command("rg -N -x 'foo|bar' f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_alt.stdout, "foo\nbar\n", "{}", r_alt.stderr);
+
+        let r_miss = run_command("rg -N -x nope f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_miss.exit_code, 1);
+        assert!(r_miss.stdout.is_empty(), "{}", r_miss.stdout);
+
+        let r_fixed = run_command("rg -N -x -F 'a.b' lit.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_fixed.exit_code, 0, "{}", r_fixed.stderr);
+        assert_eq!(r_fixed.stdout, "a.b\n", "-x applies to fixed strings too");
+
+        let r_i = run_command("rg -N -x -i FOO f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_i.stdout, "foo\n", "{}", r_i.stderr);
+
+        let r_v = run_command("rg -N -x -v foo f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_v.stdout, "foobar\n foo \nbar\n", "{}", r_v.stderr);
+
+        // Per-pattern counts use the same whole-line matcher.
+        let r_counts =
+            run_command("rg -N -x --counts -e foo -e bar f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_counts.exit_code, 0, "{}", r_counts.stderr);
+        assert_eq!(r_counts.stdout, "foo\t1\nbar\t1\n");
+
+        // Piped stdin search honors -x as well.
+        let r_in = run_command("echo foo | rg -x foo", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_in.exit_code, 0, "{}", r_in.stderr);
+        assert_eq!(r_in.stdout.trim_end(), "foo");
+        let r_in_miss = run_command("echo foobar | rg -x foo", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_in_miss.exit_code, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
