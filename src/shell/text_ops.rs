@@ -28,6 +28,7 @@ pub(super) const SORT_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("reverse", Some('r'), Some("reverse")),
     FlagSpec::flag("numeric", Some('n'), Some("numeric-sort")),
     FlagSpec::flag("human", Some('h'), Some("human-numeric-sort")),
+    FlagSpec::flag("version", Some('V'), Some("version-sort")),
     FlagSpec::flag("unique", Some('u'), Some("unique")),
     FlagSpec::flag("ignore_case", Some('f'), Some("ignore-case")),
     FlagSpec::flag("ignore_blanks", Some('b'), Some("ignore-leading-blanks")),
@@ -108,6 +109,132 @@ fn parse_human_sort_num(s: &str) -> f64 {
     base * mul
 }
 
+/// Length of the prefix of `s` before its file-suffix (`(\.[A-Za-z~][A-Za-z0-9~]*)*$`),
+/// mirroring gnulib's `file_prefixlen` used by `sort -V`.
+fn version_prefixlen(s: &[u8]) -> usize {
+    let n = s.len();
+    let mut prefixlen = 0;
+    let mut i = 0;
+    loop {
+        if i == n {
+            return prefixlen;
+        }
+        i += 1;
+        prefixlen = i;
+        while i + 1 < n && s[i] == b'.' && (s[i + 1].is_ascii_alphabetic() || s[i + 1] == b'~') {
+            i += 2;
+            while i < n && (s[i].is_ascii_alphanumeric() || s[i] == b'~') {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Sort weight of one byte in a version string; end-of-string sits between
+/// `~` and every other byte (gnulib `filevercmp`'s `order`).
+fn version_order(s: &[u8], pos: usize) -> i32 {
+    if pos == s.len() {
+        return -1;
+    }
+    let c = s[pos];
+    if c.is_ascii_digit() {
+        0
+    } else if c.is_ascii_alphabetic() {
+        c as i32
+    } else if c == b'~' {
+        -2
+    } else {
+        c as i32 + 256
+    }
+}
+
+/// Debian-style version comparison (`verrevcmp`): numeric runs compare by
+/// value, everything else by [`version_order`].
+fn version_revcmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() || j < b.len() {
+        let mut first_diff = 0i32;
+        while (i < a.len() && !a[i].is_ascii_digit()) || (j < b.len() && !b[j].is_ascii_digit()) {
+            let ca = version_order(a, i);
+            let cb = version_order(b, j);
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+            i += 1;
+            j += 1;
+        }
+        while i < a.len() && a[i] == b'0' {
+            i += 1;
+        }
+        while j < b.len() && b[j] == b'0' {
+            j += 1;
+        }
+        while i < a.len() && j < b.len() && a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            if first_diff == 0 {
+                first_diff = a[i] as i32 - b[j] as i32;
+            }
+            i += 1;
+            j += 1;
+        }
+        if i < a.len() && a[i].is_ascii_digit() {
+            return Ordering::Greater;
+        }
+        if j < b.len() && b[j].is_ascii_digit() {
+            return Ordering::Less;
+        }
+        if first_diff != 0 {
+            return first_diff.cmp(&0);
+        }
+    }
+    Ordering::Equal
+}
+
+/// GNU `sort -V` comparison (gnulib `filenvercmp`): dotfile ordering, then
+/// Debian version comparison that retries with file suffixes when the
+/// suffix-less prefixes compare equal.
+fn version_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if a.is_empty() {
+        return if b.is_empty() { Ordering::Equal } else { Ordering::Less };
+    }
+    if b.is_empty() {
+        return Ordering::Greater;
+    }
+
+    if a[0] == b'.' {
+        if b[0] != b'.' {
+            return Ordering::Less;
+        }
+        if a.len() == 1 {
+            return if b.len() == 1 { Ordering::Equal } else { Ordering::Less };
+        }
+        if b.len() == 1 {
+            return Ordering::Greater;
+        }
+        let a_dotdot = a[1] == b'.' && a.len() == 2;
+        let b_dotdot = b[1] == b'.' && b.len() == 2;
+        if a_dotdot {
+            return if b_dotdot { Ordering::Equal } else { Ordering::Less };
+        }
+        if b_dotdot {
+            return Ordering::Greater;
+        }
+    } else if b[0] == b'.' {
+        return Ordering::Greater;
+    }
+
+    let a_prefix = version_prefixlen(a);
+    let b_prefix = version_prefixlen(b);
+    let one_pass_only = a_prefix == a.len() && b_prefix == b.len();
+    let result = version_revcmp(&a[..a_prefix], &b[..b_prefix]);
+    if result != Ordering::Equal || one_pass_only {
+        result
+    } else {
+        version_revcmp(a, b)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SortKeySpec {
     start_col: Option<usize>,
@@ -117,6 +244,7 @@ struct SortKeySpec {
     numeric: bool,
     reverse: bool,
     human: bool,
+    version: bool,
     ignore_case: bool,
     ignore_blanks: bool,
 }
@@ -289,6 +417,7 @@ fn parse_sort_key_spec(spec: &str, globals: SortKeySpec) -> Result<SortKeySpec, 
     let mut numeric = false;
     let mut reverse = false;
     let mut human = false;
+    let mut version = false;
     let mut ignore_case = false;
     let mut ignore_blanks = false;
     let mut any_mod = false;
@@ -305,6 +434,10 @@ fn parse_sort_key_spec(spec: &str, globals: SortKeySpec) -> Result<SortKeySpec, 
             }
             'h' => {
                 human = true;
+                any_mod = true;
+            }
+            'V' => {
+                version = true;
                 any_mod = true;
             }
             'f' => {
@@ -327,6 +460,7 @@ fn parse_sort_key_spec(spec: &str, globals: SortKeySpec) -> Result<SortKeySpec, 
         numeric = globals.numeric;
         reverse = globals.reverse;
         human = globals.human;
+        version = globals.version;
         ignore_case = globals.ignore_case;
         ignore_blanks = globals.ignore_blanks;
     }
@@ -339,6 +473,7 @@ fn parse_sort_key_spec(spec: &str, globals: SortKeySpec) -> Result<SortKeySpec, 
         numeric,
         reverse,
         human,
+        version,
         ignore_case,
         ignore_blanks,
     })
@@ -355,6 +490,8 @@ fn compare_key_val(
     let sb = &b_line[kb.start..kb.end];
     let ord = if spec.human || spec.numeric {
         ka.num.total_cmp(&kb.num)
+    } else if spec.version {
+        version_cmp(sa.as_bytes(), sb.as_bytes())
     } else if spec.ignore_case {
         cmp_ascii_ci(sa, sb)
     } else {
@@ -390,6 +527,7 @@ pub(super) fn run_sort_sync(
         numeric: parsed.has("numeric"),
         reverse: parsed.has("reverse"),
         human: parsed.has("human"),
+        version: parsed.has("version"),
         ignore_case: parsed.has("ignore_case"),
         ignore_blanks: parsed.has("ignore_blanks"),
     };
@@ -469,6 +607,11 @@ pub(super) fn run_sort_sync(
                 .all(|((&spec, &ka), &kb)| {
                     if spec.human || spec.numeric {
                         ka.num == kb.num
+                    } else if spec.version {
+                        version_cmp(
+                            &a.line.as_bytes()[ka.start..ka.end],
+                            &b.line.as_bytes()[kb.start..kb.end],
+                        ) == std::cmp::Ordering::Equal
                     } else if spec.ignore_case {
                         a.line[ka.start..ka.end].eq_ignore_ascii_case(&b.line[kb.start..kb.end])
                     } else {
@@ -1816,6 +1959,82 @@ mod tests {
         assert_eq!(lines[0], "_", "{}", r.stdout);
         assert!(lines[1].eq_ignore_ascii_case("a") && lines[2].eq_ignore_ascii_case("a"));
         assert!(lines[3].eq_ignore_ascii_case("b") && lines[4].eq_ignore_ascii_case("b"));
+    }
+
+    #[test]
+    fn version_cmp_matches_gnu_filevercmp_ordering() {
+        use super::version_cmp;
+        use std::cmp::Ordering;
+        assert_eq!(version_cmp(b"1.0", b"1.0"), Ordering::Equal);
+        assert_eq!(version_cmp(b"1.0", b"1.0.1"), Ordering::Less);
+        assert_eq!(version_cmp(b"1.9", b"1.10"), Ordering::Less);
+        assert_eq!(version_cmp(b"1.10", b"1.9"), Ordering::Greater);
+        assert_eq!(version_cmp(b"1.0~rc1", b"1.0"), Ordering::Less);
+        assert_eq!(version_cmp(b"1.0~rc1", b"1.0~rc2"), Ordering::Less);
+        // Leading zeros are not significant for the version part.
+        assert_eq!(version_cmp(b"1.01", b"1.1"), Ordering::Equal);
+        assert_eq!(version_cmp(b"foo-1.2", b"foo-1.10"), Ordering::Less);
+        // File suffixes only break ties after suffix-less prefixes compare equal.
+        assert_eq!(version_cmp(b"a.tar.gz", b"a.zip"), Ordering::Less);
+        assert_eq!(version_cmp(b"a-1.0.tar.gz", b"a-1.0.zip"), Ordering::Less);
+        // Dotfiles sort before ordinary names.
+        assert_eq!(version_cmp(b".a", b"a"), Ordering::Less);
+        assert_eq!(version_cmp(b"", b"0"), Ordering::Less);
+    }
+
+    #[tokio::test]
+    async fn sort_version_orders_naturally_and_keeps_unsupported_modifiers_an_error() {
+        let r = crate::shell::run_command(
+            "printf '1.10\\n1.9\\n1.0~rc1\\n1.0\\n1.0.1\\n' | sort -V",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        let lines: Vec<&str> = r.stdout.lines().collect();
+        assert_eq!(
+            lines,
+            ["1.0~rc1", "1.0", "1.0.1", "1.9", "1.10"],
+            "{}",
+            r.stdout
+        );
+
+        let r_long = crate::shell::run_command(
+            "printf 'v1.10\\nv1.9\\n' | sort --version-sort",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_long.exit_code, 0, "{}", r_long.stderr);
+        assert_eq!(r_long.stdout, "v1.9\nv1.10\n", "{}", r_long.stderr);
+
+        let r_key = crate::shell::run_command(
+            "printf 'x 1.10\\ny 1.9\\nz 1.10\\n' | sort -k2V",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_key.exit_code, 0, "{}", r_key.stderr);
+        assert_eq!(r_key.stdout, "y 1.9\nx 1.10\nz 1.10\n", "{}", r_key.stderr);
+
+        let r_uniq = crate::shell::run_command("printf '1.01\\n1.1\\n' | sort -V -u", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_uniq.exit_code, 0, "{}", r_uniq.stderr);
+        assert_eq!(r_uniq.stdout, "1.01\n", "{}", r_uniq.stderr);
+
+        let r_bad = crate::shell::run_command("printf 'a\\n' | sort -k1Z", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_bad.exit_code, 2, "{}", r_bad.stdout);
+        assert!(
+            r_bad.stderr.contains("unsupported key modifier"),
+            "{}",
+            r_bad.stderr
+        );
     }
 
     #[tokio::test]
