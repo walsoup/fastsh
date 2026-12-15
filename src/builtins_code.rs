@@ -1412,7 +1412,7 @@ impl JqParser {
                     Ok((JqExpr::Builtin(name, None), 1))
                 }
             }
-            "select" | "map" | "sort_by" | "group_by" | "has" | "contains"
+            "select" | "map" | "map_values" | "sort_by" | "group_by" | "has" | "contains"
             | "startswith" | "endswith" | "test" | "split" | "join" | "ltrimstr" | "rtrimstr" => {
                 self.expect(&JqTokKind::LParen, &format!("jq: '{name}' requires '(...)' argument"))?;
                 let (arg, arg_h) = self.parse_expr(0, true, depth + 1)?;
@@ -2571,6 +2571,43 @@ fn eval_jq_depth(
                     out.append(&mut eval_jq_depth(sub, item, depth + 1, vars, abort)?);
                 }
                 Ok(vec![Value::Array(out)])
+            }
+            "map_values" => {
+                let Some(sub) = arg else {
+                    return Ok(vec![input.clone()]);
+                };
+                match input {
+                    Value::Array(arr) => {
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            if abort.load(Ordering::Relaxed) {
+                                return Err("jq: aborted".into());
+                            }
+                            // `.[] |= f`: the first output replaces, no output deletes.
+                            if let Some(v) =
+                                eval_jq_depth(sub, item, depth + 1, vars, abort)?.into_iter().next()
+                            {
+                                out.push(v);
+                            }
+                        }
+                        Ok(vec![Value::Array(out)])
+                    }
+                    Value::Object(m) => {
+                        let mut out = JqMap::new();
+                        for (k, v) in m.iter() {
+                            if abort.load(Ordering::Relaxed) {
+                                return Err("jq: aborted".into());
+                            }
+                            if let Some(nv) =
+                                eval_jq_depth(sub, v, depth + 1, vars, abort)?.into_iter().next()
+                            {
+                                out.insert(k.clone(), nv);
+                            }
+                        }
+                        Ok(vec![Value::Object(Box::new(out))])
+                    }
+                    _ => Err(format!("jq: cannot iterate over {}", jq_type_name(input))),
+                }
             }
             "sort_by" => {
                 let Some(sub) = arg else {
@@ -3969,6 +4006,49 @@ mod tests {
         );
         assert_eq!(ev(r#".n | ltrimstr("3")"#, &doc).unwrap(), vec![serde_json::json!(3)]);
         assert!(parse_jq_expr("ltrimstr").is_err(), "ltrimstr requires an argument");
+    }
+
+    #[test]
+    fn jq_map_values_keeps_first_output_and_drops_empty() {
+        let no_abort = AtomicBool::new(false);
+        let ev = |filter: &str, doc: &Value| {
+            eval_jq(&parse_jq_expr(filter).unwrap(), doc, &no_abort)
+        };
+
+        let arr: Value = serde_json::json!([1, 2, 3]).into();
+        assert_eq!(
+            ev("map_values(. + 1)", &arr).unwrap(),
+            vec![serde_json::json!([2, 3, 4])]
+        );
+        assert_eq!(
+            ev("map_values(select(. != 2))", &arr).unwrap(),
+            vec![serde_json::json!([1, 3])]
+        );
+        // Update-assignment semantics: only the first output is kept.
+        assert_eq!(
+            ev("map_values(., . + 10)", &arr).unwrap(),
+            vec![serde_json::json!([1, 2, 3])]
+        );
+
+        let obj: Value = serde_json::json!({"a": 1, "b": 2, "c": 3}).into();
+        assert_eq!(
+            ev("map_values(. * 2)", &obj).unwrap(),
+            vec![serde_json::json!({"a": 2, "b": 4, "c": 6})]
+        );
+        assert_eq!(
+            ev("map_values(select(. > 1))", &obj).unwrap(),
+            vec![serde_json::json!({"b": 2, "c": 3})]
+        );
+
+        let empty_arr: Value = serde_json::json!([]).into();
+        let empty_obj: Value = serde_json::json!({}).into();
+        assert_eq!(ev("map_values(.)", &empty_arr).unwrap(), vec![serde_json::json!([])]);
+        assert_eq!(ev("map_values(.)", &empty_obj).unwrap(), vec![serde_json::json!({})]);
+
+        // Strings and null are not iterable, matching `.[] |= f`.
+        let s: Value = serde_json::json!("abc").into();
+        assert!(ev("map_values(.)", &s).is_err());
+        assert!(ev("map_values(.)", &Value::Null).is_err());
     }
 
     #[test]
